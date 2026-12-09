@@ -73,6 +73,12 @@ Some of the universal ones are:
 
 * `MMTESTS`:
 	A list of what tests will be run.
+* `MMTEST_ITERATIONS`:
+	The number of times the test should be repeated. Default: 1.
+* `MMTEST_BOOTS`:
+	The number of machine boots over which MMTEST_ITERATIONS should be
+	spread. Must be <= MMTEST_ITERATIONS (default: 1).
+	See [Spreading iterations over several boots](#spreading-iterations-over-several-boots).
 * `AUTO_PACKAGE_INSTALL`:
 	Whether packages necessary for building or running benchmarks
 	should be automatically installed, without asking any confirmation
@@ -211,6 +217,46 @@ in `work/log/TEST_RUN/iter-0`, for a run called `TEST_RUN`).
 Note that often a configuration will run more than just one single benchmark
 (this depends on the value of the `MMTESTS` option in the config itself),
 resulting in some subdirectories being present in the results directory.
+
+### Spreading iterations over several boots
+
+In addition to run-to-run variance, benchmarks can be affected by boot-to-boot
+variance such as initial memory layout, NUMA node placement, and cache state.
+Setting `MMTEST_BOOTS` allows spreading `MMTEST_ITERATIONS` across multiple
+machine reboots.
+
+Iterations are distributed as evenly as possible across boots, with earlier
+boots receiving any remainder iterations. For example, `MMTEST_ITERATIONS=7`
+and `MMTEST_BOOTS=3` runs iterations 1–3 in boot 1, 4–5 in boot 2, and 6–7
+in boot 3.
+
+The manual workflow to execute a multi-boot test:
+1. Run `./run-mmtests.sh <options> RUNNAME`. When the iterations for the
+   current boot complete, execution pauses and prints the command to continue.
+2. Reboot the machine.
+3. Run `./run-mmtests.sh --continue <same options> RUNNAME`.
+4. Repeat steps 2 and 3 until all iterations are finished.
+
+Test progress and reboot state are tracked in `work/log/RUNNAME/mmtests-activity`.
+The `--continue` option verifies that a pending reboot request exists and
+refuses to run if the configuration changed. To run all iterations in a single
+boot instead, pass `--ignore-boots` (this can also be combined with `--continue`
+to complete remaining iterations). Each iteration records its boot tag and boot
+ID in `tests-timestamp` (`boot :: B/N <boot_id>`).
+
+Limitations:
+* Supported only for native execution with `run-mmtests.sh` (rejected by
+  `run-kvm.sh`, `run-cgroups.sh`, and `run-container.sh`).
+* `LOGDISK` on tmpfs or ramdisk is rejected because logs must survive reboots.
+* With `MMTESTS_FORCE_DATE`, each boot resets to the forced date, so activity
+  timestamps can go backwards across boot boundaries.
+
+For client/server benchmarks the server is rebooted as well; the server side
+run-mmtests.sh is continued automatically. The server's `config` must also
+use the same `MMTEST_BOOTS` as the client's.
+
+When running under Marvin, reboots and `--continue` invocations are handled
+automatically.
 
 ### Running MMTests as `root`
 
