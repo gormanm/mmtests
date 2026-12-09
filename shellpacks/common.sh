@@ -848,6 +848,10 @@ function mmtests_server_init() {
 	echo === END execute remote server command: $REMOTE_SERVER_SCRIPT --install-only ===
 }
 
+# Control directory of a run-mmtests.sh --server-mode run on the server side
+# of client/server benchmarks. Only one such run per server at a time.
+MMTESTS_SERVER_CTL=/tmp/mmtests-server
+
 function create_random_file() {
 	SIZE=$1
 	OUTPUT=$2

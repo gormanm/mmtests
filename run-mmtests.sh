@@ -82,7 +82,38 @@ usage() {
 	echo "-b|--build-only  Only build the software to test, don't run"
 	echo "   --mount-only  Only mount test disk."
 	echo "   --no-mount    Don't mount test disk."
+	echo "   --server-mode Run as the server side of a client/server benchmark (started by the client)."
 	echo "-h|--help        Prints this help."
+}
+
+# In server mode the test list and iteration settings come from the server's
+# own config, which the client checks against its config before starting the
+# server run. The server run must not start a server run of its own.
+apply_server_mode() {
+	[ "$SERVER_MODE" != "yes" ] && return
+	unset REMOTE_SERVER_HOST
+}
+
+# Server mode: publish the current test, signal readiness and wait for the
+# client to finish the test (or to abort the run)
+server_mode_wait_test() {
+	local tag=$MMTEST_ITERATION-$TEST
+
+	mkdir -p $SHELLPACK_LOG/$TEST/logs
+	echo "export SHELLPACK_LOG=$SHELLPACK_LOG LOGDIR_RESULTS=$SHELLPACK_LOG/$TEST/logs" > $MMTESTS_SERVER_CTL/current
+	touch $MMTESTS_SERVER_CTL/ready-$tag
+	echo Server ready for $TEST iteration $((MMTEST_ITERATION+1)), waiting for the client
+	EXIT_CODE=$SHELLPACK_SUCCESS
+	while [ ! -e $MMTESTS_SERVER_CTL/done-$tag ]; do
+		if [ -e $MMTESTS_SERVER_CTL/abort ]; then
+			echo Client aborted the run
+			INTERRUPT_COUNT=$((INTERRUPT_COUNT+1))
+			EXIT_CODE=$SHELLPACK_ERROR
+			break
+		fi
+		sleep 1
+	done
+	rm -f $MMTESTS_SERVER_CTL/current $MMTESTS_SERVER_CTL/ready-$tag $MMTESTS_SERVER_CTL/done-$tag
 }
 
 # For `getopt`, which is needed *now*!
@@ -90,7 +121,7 @@ install-depends util-linux
 
 # Parse command-line arguments
 ARGS=`getopt -o pmnc:bh --long performance,help,run-monitor,no-monitor,config: \
-			--long build-only,mount-only,no-mount \
+			--long build-only,mount-only,no-mount,server-mode \
 			-n run-mmtests -- "$@"`
 declare -a CONFIGS
 export CONFIGS
@@ -126,6 +157,10 @@ while true; do
 			NOMOUNT=true
 			shift
 			;;
+		--server-mode)
+			SERVER_MODE=yes
+			shift
+			;;
 		--mount-only)
 			MOUNTONLY=true
 			shift
@@ -155,6 +190,11 @@ if [ -z "$RUNNAME" ]; then
 	exit -1
 fi
 
+if [ "$SERVER_MODE" = "yes" ] && ( $BUILDONLY || [ "$MOUNTONLY" = "true" ] ); then
+	echo "ERROR: --server-mode cannot be combined with --build-only or --mount-only"
+	exit -1
+fi
+
 # Remove stale bash_arrays file
 rm -f $SCRIPTDIR/bash_arrays
 
@@ -179,6 +219,7 @@ install-depends numactl
 
 # Import MMTests configuration files
 import_configs
+apply_server_mode
 
 # Create directories that must exist
 cd $SHELLPACK_TOPLEVEL
@@ -266,6 +307,7 @@ if [ "$MMTESTS_LIMIT_CPUS" != "" ]; then
 	NUM_LOGICAL_CPUS=`ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l`
 	echo Reimporting configs
 	import_configs
+	apply_server_mode
 fi
 
 # Check monitoring
@@ -350,6 +392,12 @@ rm -rf $SHELLPACK_LOG_RUNBASE &>/dev/null
 mkdir -p $SHELLPACK_LOG_RUNBASE
 
 mmtests_wait_token "mmtests_start"
+
+if [ "$SERVER_MODE" = "yes" ]; then
+	rm -rf $MMTESTS_SERVER_CTL
+	mkdir -p $MMTESTS_SERVER_CTL || die "Failed to create $MMTESTS_SERVER_CTL"
+	echo $$ > $MMTESTS_SERVER_CTL/pid
+fi
 
 call_user_hooks init
 
@@ -577,14 +625,16 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 		# Configure transparent hugepage support as configured
 		reset_transhuge
 
-		# Run installation-only steps
-		echo Installing test $TEST
-		export INSTALL_ONLY=yes
-		./bin/run-single-test.sh $TEST ${RUNNAME}
-		if [ $? -ne 0 ]; then
-			die "Installation step failed for $TEST"
+		if [ "$SERVER_MODE" != "yes" ]; then
+			# Run installation-only steps
+			echo Installing test $TEST
+			export INSTALL_ONLY=yes
+			./bin/run-single-test.sh $TEST ${RUNNAME}
+			if [ $? -ne 0 ]; then
+				die "Installation step failed for $TEST"
+			fi
+			unset INSTALL_ONLY
 		fi
-		unset INSTALL_ONLY
 
 		# Run the test
 		echo Starting test $TEST
@@ -629,17 +679,21 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 
 		mmtests_wait_token "test_do"
 
-		setup_cgroups
-		export cg_tasks=${CGROUP_TASKS[@]}
-		if [ ${#CGROUP_TASKS[@]} -gt 0 ]; then
-			bash -c "for i in $cg_tasks; do echo \$$ > \${i}; done &&
-				/usr/bin/time -f \"time :: $TEST %U user %S system %e elapsed\" \
-				-o $SHELLPACK_LOG/timestamp ./bin/run-single-test.sh $TEST ${RUNNAME}"
+		if [ "$SERVER_MODE" = "yes" ]; then
+			server_mode_wait_test
 		else
-			/usr/bin/time -f "time :: $TEST %U user %S system %e elapsed" -o $SHELLPACK_LOG/timestamp \
-				./bin/run-single-test.sh $TEST ${RUNNAME}
+			setup_cgroups
+			export cg_tasks=${CGROUP_TASKS[@]}
+			if [ ${#CGROUP_TASKS[@]} -gt 0 ]; then
+				bash -c "for i in $cg_tasks; do echo \$$ > \${i}; done &&
+					/usr/bin/time -f \"time :: $TEST %U user %S system %e elapsed\" \
+					-o $SHELLPACK_LOG/timestamp ./bin/run-single-test.sh $TEST ${RUNNAME}"
+			else
+				/usr/bin/time -f "time :: $TEST %U user %S system %e elapsed" -o $SHELLPACK_LOG/timestamp \
+					./bin/run-single-test.sh $TEST ${RUNNAME}
+			fi
+			EXIT_CODE=$?
 		fi
-		EXIT_CODE=$?
 
 		sync
 		stop_monitors
@@ -670,14 +724,20 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 		echo test exit :: $TEST $EXIT_CODE
 		activity_log "run-mmtests: test end :: $TEST `date +%s` $EXIT_CODE"
 		teststate_log "test end :: $TEST `date +%s` $EXIT_CODE"
-		teststate_log "`cat $SHELLPACK_LOG/timestamp`"
-		rm $SHELLPACK_LOG/timestamp
+		if [ -e $SHELLPACK_LOG/timestamp ]; then
+			teststate_log "`cat $SHELLPACK_LOG/timestamp`"
+			rm $SHELLPACK_LOG/timestamp
+		fi
 
 		# Reset some parameters in case tests are sloppy
 		hugeadm --pool-pages-min DEFAULT:0 2> /dev/null
 		if [ "`lsmod | grep oprofile`" != "" ]; then
 			opcontrol --stop   > /dev/null 2> /dev/null
 			opcontrol --deinit > /dev/null 2> /dev/null
+		fi
+
+		if [ "$SERVER_MODE" = "yes" -a "$INTERRUPT_COUNT" -gt 0 ]; then
+			break
 		fi
 
 	done
@@ -787,6 +847,7 @@ run-mmtests B<[options]> test-name
  -b, --build-only	Only build the benchmark, do not execute it
      --mount-only	Only mount test disk
      --no-mount		Don't mount test disk
+     --server-mode	Run as the server side of a client/server benchmark (started by the client)
  -h, --help		Print this help
 
 =head1 DESCRIPTION
@@ -794,6 +855,11 @@ run-mmtests B<[options]> test-name
 B<run-mmtests.sh> is for test installation and execution. If monitors
 are enabled, they start monitoring after the benchmark has been installed
 and configured.
+
+When REMOTE_SERVER_HOST is set, run-mmtests.sh starts run-mmtests.sh
+--server-mode on the server, which prepares the server and runs monitors
+for every test while the client runs the benchmark. The --server-mode
+option is not meant to be used directly.
 
 The B<test-name> can be anything and only specifies the name of the
 directory under B<work/log> so uniquely identify the test. An obvious
