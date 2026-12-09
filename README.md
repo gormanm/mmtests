@@ -158,6 +158,34 @@ For an example check
 [config-scheduler-schbench](https://github.com/gormanm/mmtests/blob/master/configs/config-scheduler-schbench),
 which has: `SCHBENCH_THREADS=$(((NUM_LOGICAL_CPUS/NUM_NODES)-1))`
 
+### Client/server benchmarks
+
+For benchmarks that support a remote server, `REMOTE_SERVER_HOST` and
+`REMOTE_SERVER_USER` (both must be set, e.g. `root`) select the server machine
+and the user to log in as.
+
+When set, `run-mmtests.sh` starts `run-mmtests.sh --server-mode` on the remote
+server. The server prepares its environment using its own `config` file (such as
+test partitions, swap, THP, CPU idle limits, and tuned profiles) and runs the
+configured monitors and user monitor hooks for each test while the client executes
+the benchmark workload.
+
+Requirements:
+* Passwordless SSH access from client to server as `REMOTE_SERVER_USER`.
+* MMTests installed at the same path on the server with its own `config` file.
+* The server's `config` must use the same `MMTESTS` and `MMTEST_ITERATIONS` as
+  the client's (Marvin uses the same config for both). `run-mmtests.sh` checks
+  this before starting the server run.
+* Only one client/server run per server at a time (controlled via `/tmp/mmtests-server`).
+  A client refuses to start if another client's server run is still active. This
+  also applies to `run-cgroups.sh` and `run-kvm.sh` setups where several
+  instances use the same server.
+
+Logs from the server are stored under `work/log/TEST_RUN/iter-N/server/`, with the
+server activity log in `work/log/TEST_RUN/server-mmtests-activity` and execution
+output in `work/log/TEST_RUN/server-run-mmtests.log`. When the server is the local
+machine, no server run is started.
+
 ## Running Benchmarks
 
 The entry point to running benchmarks is  `run-mmtests.sh`. If run with `-h`

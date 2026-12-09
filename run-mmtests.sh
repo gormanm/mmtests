@@ -38,6 +38,14 @@ clean_exit()
 	fi
 }
 
+exit_handler()
+{
+	if declare -F finish_server_run > /dev/null; then
+		finish_server_run abort
+	fi
+	clean_exit
+}
+
 begin_shutdown() {
 	INTERRUPT_COUNT=$((INTERRUPT_COUNT+1))
 	TEST_PID=
@@ -70,7 +78,7 @@ begin_shutdown() {
 
 trap begin_shutdown SIGTERM
 trap begin_shutdown SIGINT
-trap clean_exit EXIT
+trap exit_handler EXIT
 
 usage() {
 	echo "$0 [-mnpbh] [-c path_to_config] runname"
@@ -114,6 +122,115 @@ server_mode_wait_test() {
 		sleep 1
 	done
 	rm -f $MMTESTS_SERVER_CTL/current $MMTESTS_SERVER_CTL/ready-$tag $MMTESTS_SERVER_CTL/done-$tag
+}
+
+SERVER_RUN_PID=
+SERVER_SSH="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=900 -o ServerAliveCountMax=100"
+
+# Client: the server run uses the server's own config. Its test list and
+# iteration settings must match the client's, otherwise both runs would wait
+# for each other forever. config-wrap.sh evaluates the config on the server.
+check_server_config() {
+	local server_cfg expected
+
+	server_cfg=$($SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST \
+		"$SCRIPTDIR/bin/config-wrap.sh 'echo SERVERCFG: iterations \${MMTEST_ITERATIONS:-1} tests \$MMTESTS'" 2>/dev/null |
+		grep '^SERVERCFG:')
+	if [ "$server_cfg" = "" ]; then
+		die "Failed to read the config on server $REMOTE_SERVER_HOST"
+	fi
+	server_cfg=$(echo $server_cfg)
+	expected=$(echo SERVERCFG: iterations $MMTEST_ITERATIONS tests $MMTESTS)
+	if [ "$server_cfg" != "$expected" ]; then
+		die "Config on server $REMOTE_SERVER_HOST does not match the client: server '${server_cfg#SERVERCFG: }', client '${expected#SERVERCFG: }'"
+	fi
+}
+
+# Client: start run-mmtests.sh --server-mode on REMOTE_SERVER_HOST
+start_server_run() {
+	local args="--server-mode"
+
+	server_run_enabled || return 0
+	if [ "$RUN_MONITOR" = "no" ]; then
+		args+=" --no-monitor"
+	else
+		args+=" --run-monitor"
+	fi
+	[ "$FORCE_PERFORMANCE_SETUP" = "yes" ] && args+=" --performance"
+	[ "$NOMOUNT" = "true" ] && args+=" --no-mount"
+
+	echo Starting server side run-mmtests.sh on $REMOTE_SERVER_HOST
+	check_server_config
+	# Do not break a server run of another client that is still active
+	if $SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST \
+		"test -e $MMTESTS_SERVER_CTL/pid && grep -qa -- --server-mode /proc/\`cat $MMTESTS_SERVER_CTL/pid\`/cmdline"; then
+		die "Another run-mmtests.sh --server-mode is active on $REMOTE_SERVER_HOST, only one client per server is supported"
+	fi
+	$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "rm -rf $MMTESTS_SERVER_CTL" ||
+		die "Failed to access server $REMOTE_SERVER_HOST"
+	$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST \
+		"cd $SCRIPTDIR && ./run-mmtests.sh $args $RUNNAME" \
+		>> $SHELLPACK_LOG_RUNBASE/server-run-mmtests.log 2>&1 &
+	SERVER_RUN_PID=$!
+	mmtests_activity_log "run-mmtests: server run start :: $REMOTE_SERVER_HOST"
+}
+
+# Client: wait until the server is ready for the current test
+wait_server_ready() {
+	[ "$SERVER_RUN_PID" = "" ] && return 0
+	echo Waiting for server $REMOTE_SERVER_HOST to be ready for $TEST
+	while ! $SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "test -e $MMTESTS_SERVER_CTL/ready-$MMTEST_ITERATION-$TEST"; do
+		if ! kill -0 $SERVER_RUN_PID 2>/dev/null; then
+			SERVER_RUN_PID=
+			die "Server side run-mmtests.sh on $REMOTE_SERVER_HOST exited, see $SHELLPACK_LOG_RUNBASE/server-run-mmtests.log"
+		fi
+		sleep 5
+	done
+}
+
+# Client: tell the server the current test is done
+signal_server_done() {
+	[ "$SERVER_RUN_PID" = "" ] && return 0
+	$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "touch $MMTESTS_SERVER_CTL/done-$MMTEST_ITERATION-$TEST" ||
+		die "Failed to signal end of $TEST to server $REMOTE_SERVER_HOST"
+}
+
+# Client: copy server logs of iterations $1..$2 (0-based, inclusive)
+copy_server_logs() {
+	local iter
+
+	for (( iter = $1; iter <= $2; iter++ )); do
+		mkdir -p $SHELLPACK_LOG_RUNBASE/iter-$iter/server
+		$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "tar -C $SHELLPACK_LOG_RUNBASE/iter-$iter -cf - ." |
+			tar -C $SHELLPACK_LOG_RUNBASE/iter-$iter/server -xf -
+		if [ $? -ne 0 ]; then
+			echo WARNING: Failed to copy logs of iteration $((iter+1)) from server $REMOTE_SERVER_HOST
+		fi
+	done
+	$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "cat $SHELLPACK_LOG_RUNBASE/mmtests-activity" \
+		> $SHELLPACK_LOG_RUNBASE/server-mmtests-activity
+}
+
+# Client: wait for the server run to finish and collect its logs. Aborts
+# the server run first if $1 is "abort" or the client was interrupted.
+finish_server_run() {
+	local waited=0
+	local rc
+
+	[ "$SERVER_RUN_PID" = "" ] && return 0
+	if [ "$1" = "abort" -o "$INTERRUPT_COUNT" -gt 0 ]; then
+		$SERVER_SSH -n $REMOTE_SERVER_USER@$REMOTE_SERVER_HOST "touch $MMTESTS_SERVER_CTL/abort"
+		while kill -0 $SERVER_RUN_PID 2>/dev/null && [ $waited -lt 600 ]; do
+			sleep 5
+			waited=$((waited+5))
+		done
+		kill $SERVER_RUN_PID 2>/dev/null
+	fi
+	wait $SERVER_RUN_PID
+	rc=$?
+	SERVER_RUN_PID=
+	mmtests_activity_log "run-mmtests: server run end :: $REMOTE_SERVER_HOST $rc"
+	copy_server_logs 0 $((MMTEST_ITERATIONS-1))
 }
 
 # For `getopt`, which is needed *now*!
@@ -401,6 +518,8 @@ fi
 
 call_user_hooks init
 
+start_server_run
+
 export MMTESTS_ACTIVITY="$SHELLPACK_LOG_RUNBASE/mmtests-activity"
 for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERATION++ )); do
 	export SHELLPACK_LOG=$SHELLPACK_LOG_RUNBASE/iter-$MMTEST_ITERATION
@@ -675,6 +794,7 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 
 		# Run single test
 		sync
+		wait_server_ready
 		start_monitors
 
 		mmtests_wait_token "test_do"
@@ -697,6 +817,7 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 
 		sync
 		stop_monitors
+		signal_server_done
 
 		mmtests_wait_token "test_done"
 
@@ -801,6 +922,8 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 	destroy_testdisk
 	gzip -f $SHELLPACK_SYSSTATEFILE
 done
+
+finish_server_run
 
 call_user_hooks end
 
