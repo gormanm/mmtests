@@ -1594,6 +1594,80 @@ function activity_log()
 	mmtests_activity_log "$@"
 }
 
+# MMTEST_BOOTS support. Boots and iterations are numbered from 1.
+MMTESTS_REBOOT_REQUEST_RE='^[0-9]+ reboot-request :: boot ([0-9]+)/([0-9]+) iteration ([0-9]+)/([0-9]+)$'
+MMTESTS_BOOTS_CONFIG_RE='run-mmtests: Boots config :: iterations ([0-9]+) boots ([0-9]+)$'
+
+function mmtests_boot_first_iteration()
+{
+	local iterations=$1
+	local boots=$2
+	local prev=$(($3 - 1))
+	local q=$((iterations / boots))
+	local r=$((iterations % boots))
+
+	echo $((prev * q + (prev < r ? prev : r) + 1))
+}
+
+function mmtests_boot_last_iteration()
+{
+	local iterations=$1
+	local boots=$2
+	local boot=$3
+
+	if [ $boot -ge $boots ]; then
+		echo $iterations
+	else
+		echo $(($(mmtests_boot_first_iteration $iterations $boots $((boot + 1))) - 1))
+	fi
+}
+
+# Applies defaults and --ignore-boots, dies on invalid configuration
+function mmtests_validate_boots()
+{
+	export MMTEST_ITERATIONS=${MMTEST_ITERATIONS:-1}
+	export MMTEST_BOOTS=${MMTEST_BOOTS:-1}
+	# Configured value, before --ignore-boots is applied
+	CONFIG_MMTEST_BOOTS=$MMTEST_BOOTS
+	if [ "$IGNORE_BOOTS" = "yes" ]; then
+		MMTEST_BOOTS=1
+	fi
+	if ! [[ "$MMTEST_ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
+		die "MMTEST_ITERATIONS ($MMTEST_ITERATIONS) must be a positive integer"
+	fi
+	if ! [[ "$MMTEST_BOOTS" =~ ^[1-9][0-9]*$ ]] || [ $MMTEST_BOOTS -gt $MMTEST_ITERATIONS ]; then
+		die "MMTEST_BOOTS ($MMTEST_BOOTS) must be a positive integer <= MMTEST_ITERATIONS ($MMTEST_ITERATIONS)"
+	fi
+}
+
+# Returns 0 and sets CONTINUE_BOOT, CONTINUE_BOOTS, CONTINUE_ITERATION,
+# CONTINUE_ITERATIONS if the last record of activity file $1 is a reboot request
+function mmtests_pending_reboot()
+{
+	local line
+
+	[ -f "$1" ] || return 1
+	line=$(tail -n 1 "$1")
+	[[ $line =~ $MMTESTS_REBOOT_REQUEST_RE ]] || return 1
+	CONTINUE_BOOT=${BASH_REMATCH[1]}
+	CONTINUE_BOOTS=${BASH_REMATCH[2]}
+	CONTINUE_ITERATION=${BASH_REMATCH[3]}
+	CONTINUE_ITERATIONS=${BASH_REMATCH[4]}
+	return 0
+}
+
+# Sets RECORDED_ITERATIONS and RECORDED_BOOTS from activity file $1
+function mmtests_boots_config()
+{
+	local line
+
+	line=$(grep "run-mmtests: Boots config ::" "$1" | tail -n 1)
+	[[ $line =~ $MMTESTS_BOOTS_CONFIG_RE ]] || return 1
+	RECORDED_ITERATIONS=${BASH_REMATCH[1]}
+	RECORDED_BOOTS=${BASH_REMATCH[2]}
+	return 0
+}
+
 function fail_log()
 {
 	[ -z $SHELLPACK_LOG ] && return
