@@ -146,6 +146,9 @@ done
 [ ! -z $CONFIGS ] || CONFIGS=( "$MMTESTS_CONFIGS" )
 
 import_configs
+if [ "${MMTEST_BOOTS:-1}" != "1" ]; then
+	die "MMTEST_BOOTS is supported only by run-mmtests.sh"
+fi
 
 # Command line has priority. However, if there wasn't any `--vm` param, check
 # if we have a list of VMs to use in the config files. If there's nothing

@@ -107,6 +107,9 @@ function prolog() {
 
 function import_config() {
 	import_configs
+	if [ "${MMTEST_BOOTS:-1}" != "1" ]; then
+		die "MMTEST_BOOTS is supported only by run-mmtests.sh"
+	fi
 }
 
 # https://www.freedesktop.org/software/systemd/man/os-release.html
